@@ -53,10 +53,6 @@ public sealed class SqlDiscoveryReadQuery(
         return Read(query with { AuthorParticipantId = authorParticipantId }, null, true, true, authorListing: true);
     }
 
-    // This is a lock object, not a cache. Without an injected cache, this instance
-    // still serializes its Read calls using this fallback gate.
-    private readonly object _uncachedGate = new();
-
     /// <summary>Resolves ranked results and public cards against one committed database view.</summary>
     private DiscoveryPage Read(DiscoveryQuery query, IReadOnlyCollection<Guid>? authoredIds, bool paged, bool includeHidden = false, bool authorListing = false)
     {
@@ -86,261 +82,260 @@ public sealed class SqlDiscoveryReadQuery(
         };
         authoredIds = authoredIds?.Distinct().Order().ToArray();
 
-        // 2. Coordinate this read with other reads using the same gate.
-        // cache?.Gate means “get Gate if cache exists”; ?? chooses _uncachedGate
-        // when it does not. lock allows only one caller through this gate at a time.
-        // A cache shared by multiple query instances supplies their shared gate.
-        // This process lock is separate from the database transaction locks below.
-        // It coordinates misses/counters without storing or sharing a DbContext.
         var readStarted = Stopwatch.GetTimestamp();
-        lock (cache?.Gate ?? _uncachedGate)
+        var lockWaitMs = 0d;
+        var sqlCountMs = 0.0;
+        var sqlRankMs = 0.0;
+        // 3. Create a fresh EF context. BindDatabase does not find/create a database:
+        // it remembers this connection configuration and rejects reuse of the same
+        // cache for a different one (whose IDs/revision numbers could overlap).
+        // ?. skips this call entirely when caching was omitted.
+        using var db = open();
+        cache?.BindDatabase(db.Database.GetConnectionString()!);
+        if (query.SearchText is not null)
+            DiscoveryFullTextSchema.EnsureAvailable(db);
+
+        var cachePage = paged && query.SearchText is null;
+        var external = paged && !includeHidden ? cache?.External : null;
+        var pageKey = DiscoveryCache.PageKey(query, authoredIds, includeHidden);
+        var externalPageKey = cachePage && external is not null ? cache!.ExternalKey("page:" + pageKey) : null;
+        var memoryPage = cachePage ? cache?.PeekPage(pageKey) : null;
+        var redisPageStarted = Stopwatch.GetTimestamp();
+        var remotePage = memoryPage is null && externalPageKey is not null
+            ? external!.ReadEntries<DiscoveryPage>([externalPageKey])[0]
+            : null;
+        var redisPageMs = memoryPage is null && externalPageKey is not null
+            ? Stopwatch.GetElapsedTime(redisPageStarted).TotalMilliseconds : 0;
+        var candidateIds = (memoryPage ?? remotePage)?.Value.Items.Select(item => item.NodeId).ToArray() ?? [];
+
+        var sqlStarted = Stopwatch.GetTimestamp();
+        using var transaction = db.Database.BeginTransaction(IsolationLevel.Snapshot);
+        var sqlStartMs = Stopwatch.GetElapsedTime(sqlStarted).TotalMilliseconds;
+        var revisionStarted = Stopwatch.GetTimestamp();
+        var revision = DiscoveryEntityCache.ReadVersions(db, external is null ? [] : candidateIds);
+        var revisionMs = Stopwatch.GetElapsedTime(revisionStarted).TotalMilliseconds;
+        Telemetry.MeasureDiscovery(DiscoveryPhase.RevisionCheck, DiscoveryMeasurementOutcome.Completed, revisionStarted);
+
+        var rankedInMemory = cachePage ? cache?.FindPage(pageKey, revision.PageVersion) : null;
+        var externalPage = rankedInMemory is null && remotePage?.Revision == revision.PageVersion
+            ? remotePage.Value
+            : null;
+
+        // Only a ranked page miss coordinates with readers for the same key and revision.
+        // The SQL snapshot and validation above are independent for each reader.
+        var waitStarted = Stopwatch.GetTimestamp();
+        using var rebuild = rankedInMemory is null && externalPage is null && cachePage
+            ? cache?.CoordinatePageRebuild(pageKey, revision.PageVersion) : null;
+        if (rebuild is not null)
         {
-            var lockWaitMs = Stopwatch.GetElapsedTime(readStarted).TotalMilliseconds;
-            var sqlCountMs = 0.0;
-            var sqlRankMs = 0.0;
-            // 3. Create a fresh EF context. BindDatabase does not find/create a database:
-            // it remembers this connection configuration and rejects reuse of the same
-            // cache for a different one (whose IDs/revision numbers could overlap).
-            // ?. skips this call entirely when caching was omitted.
-            using var db = open();
-            cache?.BindDatabase(db.Database.GetConnectionString()!);
-            if (query.SearchText is not null)
-                DiscoveryFullTextSchema.EnsureAvailable(db);
-
-            var cachePage = paged && query.SearchText is null;
-            var external = paged && !includeHidden ? cache?.External : null;
-            var pageKey = DiscoveryCache.PageKey(query, authoredIds, includeHidden);
-            var externalPageKey = cachePage && external is not null ? cache!.ExternalKey("page:" + pageKey) : null;
-            var memoryPage = cachePage ? cache?.PeekPage(pageKey) : null;
-            var redisPageStarted = Stopwatch.GetTimestamp();
-            var remotePage = memoryPage is null && externalPageKey is not null
-                ? external!.ReadEntries<DiscoveryPage>([externalPageKey])[0]
-                : null;
-            var redisPageMs = memoryPage is null && externalPageKey is not null
-                ? Stopwatch.GetElapsedTime(redisPageStarted).TotalMilliseconds : 0;
-            var candidateIds = (memoryPage ?? remotePage)?.Value.Items.Select(item => item.NodeId).ToArray() ?? [];
-
-            var sqlStarted = Stopwatch.GetTimestamp();
-            using var transaction = db.Database.BeginTransaction(IsolationLevel.Snapshot);
-            var sqlStartMs = Stopwatch.GetElapsedTime(sqlStarted).TotalMilliseconds;
-            var revisionStarted = Stopwatch.GetTimestamp();
-            var revision = DiscoveryEntityCache.ReadVersions(db, external is null ? [] : candidateIds);
-            var revisionMs = Stopwatch.GetElapsedTime(revisionStarted).TotalMilliseconds;
-            Telemetry.MeasureDiscovery(DiscoveryPhase.RevisionCheck, DiscoveryMeasurementOutcome.Completed, revisionStarted);
-
-            DiscoveryPage page = null!;
-            var pageMiss = !cachePage || cache is null || !cache.TryPage(pageKey, revision.PageVersion, out page!);
-            var externalPage = pageMiss && remotePage?.Revision == revision.PageVersion
-                ? remotePage.Value
-                : null;
-            if (externalPage is not null)
-            {
-                page = externalPage;
-                pageMiss = false;
-            }
-
-            if (pageMiss)
-            {
-                var rebuildStarted = Stopwatch.GetTimestamp();
-                // 6. Build deferred EF query expressions, then execute count and page.
-                // Count and page use the same filter predicates. The count includes all
-                // matches; OFFSET/FETCH limits only the ranked rows returned to the host.
-                var filtered = DiscoveryEfQuery.Build(db, query, authoredIds,
-                    includeHidden && !(authorListing && query.SearchText is not null));
-                // Build returns IQueryable: no candidates have been enumerated yet.
-                // TagWith adds a SQL comment for identifying this statement in plans/logs.
-                // Count executes a database aggregate, not an in-memory list count.
-                var countStarted = Stopwatch.GetTimestamp();
-                var total = filtered.TagWith("Discovery count").Count();
-
-                sqlCountMs = Stopwatch.GetElapsedTime(countStarted).TotalMilliseconds;
-
-                var offset = paged ? ((long)query.Page - 1) * IDiscoveryService.PageSize : 0;
-                // Count is an int, so an offset below total fits Skip(int). Test the
-                // long offset first to safely handle even int.MaxValue page numbers.
-                // The ternary returns an empty list beyond the total; otherwise ToList
-                // executes the ordered/paged SQL. Only selected rows reach the application.
-                var rankStarted = Stopwatch.GetTimestamp();
-                var rows = offset >= total
-                    ? []
-                    : filtered
-                        .OrderByDescending(node => node.RankingScore)
-                        .ThenByDescending(node => node.VoteCount)
-                        .ThenByDescending(node => node.UpdatedAt)
-                        .ThenBy(node => EF.Functions.Collate(node.Title, DiscoveryTextCollation.Name))
-                        .ThenBy(node => EF.Functions.Collate(node.NodeId.ToString(), "Latin1_General_100_BIN2"))
-                        .Skip((int)offset)
-                        .Take(paged ? IDiscoveryService.PageSize : Math.Max(1, total))
-                        .Select(node => new RankRow
-                        {
-                            NodeId = node.NodeId,
-                            VoteCount = node.VoteCount,
-                            AverageVote = node.AverageVote,
-                            RankingScore = node.RankingScore
-                        })
-                        .TagWith("Discovery ranked page")
-                        .ToList();
-
-                if (offset < total) sqlRankMs = Stopwatch.GetElapsedTime(rankStarted).TotalMilliseconds;
-
-                // Assign global ranks locally to the already selected rows, not to all nodes.
-                var items = rows.Select((row, index) => new RankedDiscoveryItem(
-                    row.NodeId,
-                    checked((int)offset + index + 1),
-                    row.RankingScore,
-                    row.VoteCount,
-                    row.AverageVote))
-                    .ToArray();
-                page = new DiscoveryPage(Array.AsReadOnly(items), total, query.Page, IDiscoveryService.PageSize);
-                Telemetry.MeasureDiscovery(DiscoveryPhase.PageRebuild, DiscoveryMeasurementOutcome.Completed, rebuildStarted);
-            }
-
-            // 7. Resolve public display cards for the ranked IDs.
-            // cards collects both cache hits and database results for this response.
-            // missing contains IDs whose display data is absent from the detail cache;
-            // it does NOT mean the node is missing from the database.
-            var cardsStarted = Stopwatch.GetTimestamp();
-            var cards = new Dictionary<Guid, DiscoveryCard>();
-            var missing = new List<Guid>();
-            // A page hit does not imply a card hit: the two layers have separate revisions.
-            // Collect missing IDs before ReadCards' fixed metadata/summary batches,
-            // avoiding a query per node. With no cache, every selected ID is missing here.
-            var moderatorVisible = query.IncludeHidden && includeHidden;
-            foreach (var item in page.Items)
-            {
-                if (cache is not null && cache.TryDetail(revision.DetailVersion, item.NodeId, moderatorVisible, out var card))
-                {
-                    cards.Add(item.NodeId, card);
-                }
-                else
-                {
-                    missing.Add(item.NodeId);
-                }
-            }
-
-            var memoryCardCount = cards.Count;
-            var externalCards = new List<DiscoveryCard>();
-            string DetailKey(Guid id) => cache!.ExternalKey($"card-metadata-v2:{id:N}");
-            if (external is not null && missing.Count > 0)
-            {
-                var remote = external.Read<DiscoveryCard>(missing.Select(DetailKey).ToArray(), revision.DetailVersion);
-                for (var index = missing.Count - 1; index >= 0; index--)
-                {
-                    var card = remote[index];
-                    if (card is null || card.NodeId != missing[index]) continue;
-                    externalCards.Add(card);
-                    cards.Add(card.NodeId, card);
-                    missing.RemoveAt(index);
-                }
-            }
-
-            // 8. Load only missing cards. ReadCards uses one EF metadata batch and one
-            // SQL summary batch plus up to three bounded EF breadcrumb hops.
-            // An empty missing list returns without any card query.
-            var detailStarted = Stopwatch.GetTimestamp();
-            var loaded = ReadCards(db, missing.ToArray(), moderatorVisible, components: external is not null);
-            foreach (var card in loaded.Values)
-            {
-                cards[card.NodeId] = card;
-            }
-
-            var entityWrites = new List<(string Key, DiscoveryEntityCache.Payload Value)>();
-            if (external is not null && (externalCards.Count > 0 || loaded.Count > 0))
-            {
-                var components = externalCards.Concat(loaded.Values).ToDictionary(card => card.NodeId);
-                // A ranking rebuild can select nodes outside the candidate page.
-                var manifest = components.Keys.All(candidateIds.Contains)
-                    ? revision
-                    : DiscoveryEntityCache.ReadVersions(db, components.Keys.ToArray(), checkPage: false);
-                foreach (var id in components.Keys) cards.Remove(id);
-                foreach (var (id, card) in DiscoveryEntityCache.Assemble(db, cache!, manifest, components, entityWrites))
-                    cards.Add(id, card);
-            }
-            if (missing.Count > 0 || entityWrites.Count > 0)
-                Telemetry.MeasureDiscovery(DiscoveryPhase.DetailRebuild, DiscoveryMeasurementOutcome.Completed, detailStarted);
-
-            // 9. Finish the consistent read before publishing any newly loaded entries.
-            // Exceptions before this point leave these attempted results out of the cache.
-            // Attach the first ancestry segment in one query per Discovery page.
-            // Keep fresh vote totals out of the cached card metadata.
-            var ancestors = new Dictionary<Guid, AncestorPreview>();
-            if (paged && query.ParentNodeId is null)
-            {
-                var ancestorIds = cards.Values.Where(card => !card.IsHidden)
-                    .SelectMany(card => card.BreadcrumbSegment?.Items ?? [])
-                    .Select(item => item.NodeId).Distinct().ToArray();
-                if (ancestorIds.Length > 0)
-                    ancestors = ReadAncestorPreviews(db, ancestorIds);
-            }
-
-            var subnodes = paged && !includeHidden && query.NodeId is null && query.ParentNodeId is null
-                ? ReadSubnodePreviews(db, cards.Values.Where(card => !card.IsHidden && card.ChildTypes.Any(type => type.Count > 0))
-                    .Select(card => card.NodeId).ToArray())
-                : new Dictionary<Guid, DiscoverySubnodePreview>();
-
-            var cardsMs = Stopwatch.GetElapsedTime(cardsStarted).TotalMilliseconds;
-            var commitStarted = Stopwatch.GetTimestamp();
-            transaction.Commit();
-
-            // Publish only successfully completed committed reads. Detail entries are immutable
-            // and independent of filters/ordered page IDs and contain no participant-specific votes.
-            if ((pageMiss || externalPage is not null) && cachePage)
-            {
-                cache?.PutPage(pageKey, revision.PageVersion, page);
-            }
-            foreach (var id in loaded.Keys.Concat(externalCards.Select(card => card.NodeId)))
-                if (cards.TryGetValue(id, out var card))
-                    cache?.PutDetail(revision.DetailVersion, card, moderatorVisible);
-
-            if (pageMiss && externalPageKey is not null && page.Items.Count > 0)
-                external!.Write(externalPageKey, revision.PageVersion, page);
-            if (external is not null)
-            {
-                foreach (var (key, payload) in entityWrites)
-                    external.Write(key, 0, payload);
-                foreach (var card in loaded.Values)
-                    if (cards.ContainsKey(card.NodeId))
-                        external.Write(DetailKey(card.NodeId), revision.DetailVersion, card);
-            }
-
-            var commitAndPublishMs = Stopwatch.GetElapsedTime(commitStarted).TotalMilliseconds;
-
-            // 10. Return a copy with its public cards attached. Cached ranked pages remain
-            // separate from detail entries; personalized participant votes are not included.
-            var result = page with
-            {
-                Items = Array.AsReadOnly(page.Items
-                    .Select(item =>
-                    {
-                        var card = WithAncestorPreviews(cards.GetValueOrDefault(item.NodeId), ancestors);
-                        return item with
-                        {
-                            Card = card is not null && subnodes.TryGetValue(item.NodeId, out var preview)
-                                ? card with { SubnodePreview = preview }
-                                : card
-                        };
-                    })
-                    .ToArray())
-            };
-            var rankingSource = pageMiss ? DiscoveryCacheSource.Sql
-                : externalPage is not null ? DiscoveryCacheSource.Redis : DiscoveryCacheSource.ProcessMemory;
-            Telemetry.RecordDiscoveryCache(new(page.Page, rankingSource, memoryCardCount,
-                externalCards.Count, loaded.Count, page.Items.Count - cards.Count)
-            {
-                Scope = query.NodeId is not null ? "node" : query.ParentNodeId is not null ? "subnodes"
-                    : query.SearchText is not null || authoredIds is not null || authorListing ? "filtered" : "discovery",
-                TotalMs = Stopwatch.GetElapsedTime(readStarted).TotalMilliseconds,
-                LockWaitMs = lockWaitMs,
-                RedisPageMs = redisPageMs,
-                SqlStartMs = sqlStartMs,
-                RevisionMs = revisionMs,
-                SqlCountMs = sqlCountMs,
-                SqlRankMs = sqlRankMs,
-                CardsMs = cardsMs,
-                CommitAndPublishMs = commitAndPublishMs
-            });
-            return result;
+            lockWaitMs = Stopwatch.GetElapsedTime(waitStarted).TotalMilliseconds;
+            rankedInMemory = cache!.FindPage(pageKey, revision.PageVersion);
         }
+        if (cachePage) cache?.RecordPageLookup(rankedInMemory is not null);
+
+        var page = rankedInMemory ?? externalPage;
+        var pageMiss = page is null;
+        if (page is null)
+        {
+            var rebuildStarted = Stopwatch.GetTimestamp();
+            // 6. Build deferred EF query expressions, then execute count and page.
+            // Count and page use the same filter predicates. The count includes all
+            // matches; OFFSET/FETCH limits only the ranked rows returned to the host.
+            var filtered = DiscoveryEfQuery.Build(db, query, authoredIds,
+                includeHidden && !(authorListing && query.SearchText is not null));
+            // Build returns IQueryable: no candidates have been enumerated yet.
+            // TagWith adds a SQL comment for identifying this statement in plans/logs.
+            // Count executes a database aggregate, not an in-memory list count.
+            var countStarted = Stopwatch.GetTimestamp();
+            var total = filtered.TagWith("Discovery count").Count();
+
+            sqlCountMs = Stopwatch.GetElapsedTime(countStarted).TotalMilliseconds;
+
+            var offset = paged ? ((long)query.Page - 1) * IDiscoveryService.PageSize : 0;
+            // Count is an int, so an offset below total fits Skip(int). Test the
+            // long offset first to safely handle even int.MaxValue page numbers.
+            // The ternary returns an empty list beyond the total; otherwise ToList
+            // executes the ordered/paged SQL. Only selected rows reach the application.
+            var rankStarted = Stopwatch.GetTimestamp();
+            var rows = offset >= total
+                ? []
+                : filtered
+                    .OrderByDescending(node => node.RankingScore)
+                    .ThenByDescending(node => node.VoteCount)
+                    .ThenByDescending(node => node.UpdatedAt)
+                    .ThenBy(node => EF.Functions.Collate(node.Title, DiscoveryTextCollation.Name))
+                    .ThenBy(node => EF.Functions.Collate(node.NodeId.ToString(), "Latin1_General_100_BIN2"))
+                    .Skip((int)offset)
+                    .Take(paged ? IDiscoveryService.PageSize : Math.Max(1, total))
+                    .Select(node => new RankRow
+                    {
+                        NodeId = node.NodeId,
+                        VoteCount = node.VoteCount,
+                        AverageVote = node.AverageVote,
+                        RankingScore = node.RankingScore
+                    })
+                    .TagWith("Discovery ranked page")
+                    .ToList();
+
+            if (offset < total) sqlRankMs = Stopwatch.GetElapsedTime(rankStarted).TotalMilliseconds;
+
+            // Assign global ranks locally to the already selected rows, not to all nodes.
+            var items = rows.Select((row, index) => new RankedDiscoveryItem(
+                row.NodeId,
+                checked((int)offset + index + 1),
+                row.RankingScore,
+                row.VoteCount,
+                row.AverageVote))
+                .ToArray();
+            page = new DiscoveryPage(Array.AsReadOnly(items), total, query.Page, IDiscoveryService.PageSize);
+            Telemetry.MeasureDiscovery(DiscoveryPhase.PageRebuild, DiscoveryMeasurementOutcome.Completed, rebuildStarted);
+        }
+
+        // 7. Resolve public display cards for the ranked IDs.
+        // cards collects both cache hits and database results for this response.
+        // missing contains IDs whose display data is absent from the detail cache;
+        // it does NOT mean the node is missing from the database.
+        var cardsStarted = Stopwatch.GetTimestamp();
+        var cards = new Dictionary<Guid, DiscoveryCard>();
+        var missing = new List<Guid>();
+        // A page hit does not imply a card hit: the two layers have separate revisions.
+        // Collect missing IDs before ReadCards' fixed metadata/summary batches,
+        // avoiding a query per node. With no cache, every selected ID is missing here.
+        var moderatorVisible = query.IncludeHidden && includeHidden;
+        foreach (var item in page.Items)
+        {
+            if (cache is not null && cache.TryDetail(revision.DetailVersion, item.NodeId, moderatorVisible, out var card))
+            {
+                cards.Add(item.NodeId, card);
+            }
+            else
+            {
+                missing.Add(item.NodeId);
+            }
+        }
+
+        var memoryCardCount = cards.Count;
+        var externalCards = new List<DiscoveryCard>();
+        string DetailKey(Guid id) => cache!.ExternalKey($"card-metadata-v2:{id:N}");
+        if (external is not null && missing.Count > 0)
+        {
+            var remote = external.Read<DiscoveryCard>(missing.Select(DetailKey).ToArray(), revision.DetailVersion);
+            for (var index = missing.Count - 1; index >= 0; index--)
+            {
+                var card = remote[index];
+                if (card is null || card.NodeId != missing[index]) continue;
+                externalCards.Add(card);
+                cards.Add(card.NodeId, card);
+                missing.RemoveAt(index);
+            }
+        }
+
+        // 8. Load only missing cards. ReadCards uses one EF metadata batch and one
+        // SQL summary batch plus up to three bounded EF breadcrumb hops.
+        // An empty missing list returns without any card query.
+        var detailStarted = Stopwatch.GetTimestamp();
+        var loaded = ReadCards(db, missing.ToArray(), moderatorVisible, components: external is not null);
+        foreach (var card in loaded.Values)
+        {
+            cards[card.NodeId] = card;
+        }
+
+        var entityWrites = new List<(string Key, DiscoveryEntityCache.Payload Value)>();
+        if (external is not null && (externalCards.Count > 0 || loaded.Count > 0))
+        {
+            var components = externalCards.Concat(loaded.Values).ToDictionary(card => card.NodeId);
+            // A ranking rebuild can select nodes outside the candidate page.
+            var manifest = components.Keys.All(candidateIds.Contains)
+                ? revision
+                : DiscoveryEntityCache.ReadVersions(db, components.Keys.ToArray(), checkPage: false);
+            foreach (var id in components.Keys) cards.Remove(id);
+            foreach (var (id, card) in DiscoveryEntityCache.Assemble(db, cache!, manifest, components, entityWrites))
+                cards.Add(id, card);
+        }
+        if (missing.Count > 0 || entityWrites.Count > 0)
+            Telemetry.MeasureDiscovery(DiscoveryPhase.DetailRebuild, DiscoveryMeasurementOutcome.Completed, detailStarted);
+
+        // 9. Finish the consistent read before publishing any newly loaded entries.
+        // Exceptions before this point leave these attempted results out of the cache.
+        // Attach the first ancestry segment in one query per Discovery page.
+        // Keep fresh vote totals out of the cached card metadata.
+        var ancestors = new Dictionary<Guid, AncestorPreview>();
+        if (paged && query.ParentNodeId is null)
+        {
+            var ancestorIds = cards.Values.Where(card => !card.IsHidden)
+                .SelectMany(card => card.BreadcrumbSegment?.Items ?? [])
+                .Select(item => item.NodeId).Distinct().ToArray();
+            if (ancestorIds.Length > 0)
+                ancestors = ReadAncestorPreviews(db, ancestorIds);
+        }
+
+        var subnodes = paged && !includeHidden && query.NodeId is null && query.ParentNodeId is null
+            ? ReadSubnodePreviews(db, cards.Values.Where(card => !card.IsHidden && card.ChildTypes.Any(type => type.Count > 0))
+                .Select(card => card.NodeId).ToArray())
+            : new Dictionary<Guid, DiscoverySubnodePreview>();
+
+        var cardsMs = Stopwatch.GetElapsedTime(cardsStarted).TotalMilliseconds;
+        var commitStarted = Stopwatch.GetTimestamp();
+        transaction.Commit();
+
+        // Publish only successfully completed committed reads. Detail entries are immutable
+        // and independent of filters/ordered page IDs and contain no participant-specific votes.
+        if ((pageMiss || externalPage is not null) && cachePage)
+        {
+            cache?.PutPage(pageKey, revision.PageVersion, page);
+        }
+        foreach (var id in loaded.Keys.Concat(externalCards.Select(card => card.NodeId)))
+            if (cards.TryGetValue(id, out var card))
+                cache?.PutDetail(revision.DetailVersion, card, moderatorVisible);
+
+        if (pageMiss && externalPageKey is not null && page.Items.Count > 0)
+            external!.Write(externalPageKey, revision.PageVersion, page);
+        if (external is not null)
+        {
+            foreach (var (key, payload) in entityWrites)
+                external.Write(key, revision.DetailVersion, payload);
+            foreach (var card in loaded.Values)
+                if (cards.ContainsKey(card.NodeId))
+                    external.Write(DetailKey(card.NodeId), revision.DetailVersion, card);
+        }
+
+        var commitAndPublishMs = Stopwatch.GetElapsedTime(commitStarted).TotalMilliseconds;
+
+        // 10. Return a copy with its public cards attached. Cached ranked pages remain
+        // separate from detail entries; personalized participant votes are not included.
+        var result = page with
+        {
+            Items = Array.AsReadOnly(page.Items
+                .Select(item =>
+                {
+                    var card = WithAncestorPreviews(cards.GetValueOrDefault(item.NodeId), ancestors);
+                    return item with
+                    {
+                        Card = card is not null && subnodes.TryGetValue(item.NodeId, out var preview)
+                            ? card with { SubnodePreview = preview }
+                            : card
+                    };
+                })
+                .ToArray())
+        };
+        var rankingSource = pageMiss ? DiscoveryCacheSource.Sql
+            : externalPage is not null ? DiscoveryCacheSource.Redis : DiscoveryCacheSource.ProcessMemory;
+        Telemetry.RecordDiscoveryCache(new(page.Page, rankingSource, memoryCardCount,
+            externalCards.Count, loaded.Count, page.Items.Count - cards.Count)
+        {
+            Scope = query.NodeId is not null ? "node" : query.ParentNodeId is not null ? "subnodes"
+                : query.SearchText is not null || authoredIds is not null || authorListing ? "filtered" : "discovery",
+            TotalMs = Stopwatch.GetElapsedTime(readStarted).TotalMilliseconds,
+            LockWaitMs = lockWaitMs,
+            RedisPageMs = redisPageMs,
+            SqlStartMs = sqlStartMs,
+            RevisionMs = revisionMs,
+            SqlCountMs = sqlCountMs,
+            SqlRankMs = sqlRankMs,
+            CardsMs = cardsMs,
+            CommitAndPublishMs = commitAndPublishMs
+        });
+        return result;
     }
 
     private static Dictionary<Guid, DiscoverySubnodePreview> ReadSubnodePreviews(AtlasDataContext db, Guid[] parentIds)

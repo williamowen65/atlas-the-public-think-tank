@@ -26,14 +26,43 @@ public sealed class DiscoveryCache : IDisposable
 
     internal string ExternalKey(string key) => $"atlas:discovery:v2:{_externalNamespace}:{key}";
 
-    // SqlDiscoveryReadQuery holds this gate while reading or publishing cache entries.
-    // It coordinates misses and counter updates; no DbContext is stored in the cache.
-    internal object Gate { get; } = new();
-    public long PageHits { get; private set; }
-    public long PageMisses { get; private set; }
-    public long DetailHits { get; private set; }
-    public long DetailMisses { get; private set; }
-    public long RejectedEntries { get; private set; }
+    private readonly object _cacheState = new();
+    private readonly Dictionary<(string Key, long Revision), PageRebuild> _pageRebuilds = new();
+    private long _pageHits, _pageMisses, _detailHits, _detailMisses, _rejectedEntries;
+    public long PageHits => Interlocked.Read(ref _pageHits);
+    public long PageMisses => Interlocked.Read(ref _pageMisses);
+    public long DetailHits => Interlocked.Read(ref _detailHits);
+    public long DetailMisses => Interlocked.Read(ref _detailMisses);
+    public long RejectedEntries => Interlocked.Read(ref _rejectedEntries);
+
+    internal IDisposable CoordinatePageRebuild(string key, long revision)
+    {
+        var identity = (key, revision);
+        PageRebuild rebuild;
+        lock (_cacheState)
+        {
+            if (!_pageRebuilds.TryGetValue(identity, out rebuild!))
+                _pageRebuilds.Add(identity, rebuild = new(this, identity));
+            rebuild.Users++;
+        }
+
+        Monitor.Enter(rebuild);
+        return rebuild;
+    }
+
+    private sealed class PageRebuild(DiscoveryCache owner, (string Key, long Revision) identity) : IDisposable
+    {
+        internal int Users { get; set; }
+
+        public void Dispose()
+        {
+            Monitor.Exit(this);
+            lock (owner._cacheState)
+            {
+                if (--Users == 0) owner._pageRebuilds.Remove(identity);
+            }
+        }
+    }
 
     /// <summary>Creates independent memory budgets and a fixed lifetime for each entry.</summary>
     public DiscoveryCache(
@@ -63,18 +92,21 @@ public sealed class DiscoveryCache : IDisposable
     /// <summary>Prevents identical IDs or revision numbers from mixing different databases.</summary>
     internal void BindDatabase(string connectionString)
     {
-        if (_database is not null && _database != connectionString)
+        lock (_cacheState)
         {
-            throw new InvalidOperationException("A Discovery cache cannot be shared across different databases.");
-        }
+            if (_database is not null && _database != connectionString)
+            {
+                throw new InvalidOperationException("A Discovery cache cannot be shared across different databases.");
+            }
 
-        if (_database is null && External is not null)
-        {
-            var sql = new SqlConnectionStringBuilder(connectionString);
-            var identity = JsonSerializer.Serialize(new[] { sql.DataSource, sql.InitialCatalog });
-            _externalNamespace = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
+            if (_database is null && External is not null)
+            {
+                var sql = new SqlConnectionStringBuilder(connectionString);
+                var identity = JsonSerializer.Serialize(new[] { sql.DataSource, sql.InitialCatalog });
+                _externalNamespace = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
+            }
+            _database = connectionString;
         }
-        _database = connectionString;
     }
 
     /// <summary>
@@ -124,21 +156,15 @@ public sealed class DiscoveryCache : IDisposable
     internal RedisDiscoveryCache.Entry<DiscoveryPage>? PeekPage(string key) =>
         _pages.Get<RedisDiscoveryCache.Entry<DiscoveryPage>>(key);
 
-    /// <summary>Looks up ranked IDs and totals; public cards are resolved separately.</summary>
-    internal bool TryPage(string key, long revision, out DiscoveryPage page)
-    {
-        if (PeekPage(key) is { } entry && entry.Revision == revision)
-        {
-            PageHits++;
-            Telemetry.CacheLookup(detail: false, hit: true);
-            page = entry.Value;
-            return true;
-        }
+    /// <summary>Looks up ranked IDs and totals after checking the SQL page revision.</summary>
+    internal DiscoveryPage? FindPage(string key, long revision) =>
+        PeekPage(key) is { } entry && entry.Revision == revision ? entry.Value : null;
 
-        PageMisses++;
-        Telemetry.CacheLookup(detail: false, hit: false);
-        page = null!;
-        return false;
+    internal void RecordPageLookup(bool hit)
+    {
+        if (hit) Interlocked.Increment(ref _pageHits);
+        else Interlocked.Increment(ref _pageMisses);
+        Telemetry.CacheLookup(detail: false, hit: hit);
     }
 
     /// <summary>Stores a completed page with an estimated size charged to its budget.</summary>
@@ -148,15 +174,21 @@ public sealed class DiscoveryCache : IDisposable
         var size = 512 + page.Items.Count * 128;
         if (size > _pageBudget)
         {
-            RejectedEntries++;
+            Interlocked.Increment(ref _rejectedEntries);
             return;
         }
 
-        _pages.Set(key, new RedisDiscoveryCache.Entry<DiscoveryPage>(revision, page), new MemoryCacheEntryOptions
+        lock (_cacheState)
         {
-            AbsoluteExpirationRelativeToNow = _expiration,
-            Size = size
-        });
+            // SQL revisions are increasing within the database. A late snapshot
+            // can finish its response without replacing the newer cached page.
+            if (PeekPage(key) is { } current && current.Revision > revision) return;
+            _pages.Set(key, new RedisDiscoveryCache.Entry<DiscoveryPage>(revision, page), new MemoryCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = _expiration,
+                Size = size
+            });
+        }
     }
 
     /// <summary>Reuses a display card within its revision and authorized visibility namespace.</summary>
@@ -164,13 +196,13 @@ public sealed class DiscoveryCache : IDisposable
     {
         if (_details.TryGetValue((version, id, moderatorVisible), out DiscoveryCard? value))
         {
-            DetailHits++;
+            Interlocked.Increment(ref _detailHits);
             Telemetry.CacheLookup(detail: true, hit: true);
             card = value!;
             return true;
         }
 
-        DetailMisses++;
+        Interlocked.Increment(ref _detailMisses);
         Telemetry.CacheLookup(detail: true, hit: false);
         card = null!;
         return false;
@@ -200,7 +232,7 @@ public sealed class DiscoveryCache : IDisposable
             (block.Content.Title?.Length ?? 0) + (block.Content.Description?.Length ?? 0)));
         if (size > Math.Min(128 * 1024, _detailBudget))
         {
-            RejectedEntries++;
+            Interlocked.Increment(ref _rejectedEntries);
             return;
         }
 

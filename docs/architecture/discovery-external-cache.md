@@ -56,6 +56,28 @@ Oversized blocks are omitted from the preview. When the combined preview
 exceeds the JSON size limit, the card uses its text excerpt. The full post
 loads its own description.
 
+## Concurrent requests
+
+SQL remains the source of truth. Each request validates its cached candidates
+against its own SQL snapshot. A matching page can continue immediately. On a
+miss, readers in the same API process coordinate only if the page key and SQL
+page revision match. The waiting reader rechecks memory before rebuilding.
+
+```mermaid
+flowchart TD
+    Read["Read SQL snapshot and check revision"] --> Match{"Ranking matches?"}
+    Match -- Yes --> Resolve["Resolve cards and commit"]
+    Match -- No --> Rebuild["Coordinate rebuild for the same page and revision"]
+    Rebuild --> Resolve
+    Resolve --> Publish["Publish without replacing newer cache entries"]
+```
+
+A request can finish after a newer snapshot has already published. Memory
+guards the ranked-page update, and Redis compares and writes the revision
+atomically. In-memory card entries already include the detail revision in
+their key. SQL revision equality still controls cache hits. The cache audit's
+`lock ms` column measures waiting to coordinate a page rebuild.
+
 ## Retention and SQL fallback
 
 Redis keys use the database-scoped `atlas:discovery:v2:` namespace. Entries

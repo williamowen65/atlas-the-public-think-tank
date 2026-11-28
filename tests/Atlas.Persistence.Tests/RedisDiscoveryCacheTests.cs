@@ -35,6 +35,33 @@ public sealed class RedisDiscoveryCacheTests
     }
 
     [TestMethod]
+    public void Redis_rejects_an_older_publish_from_another_reader()
+    {
+        var connection = ConnectionString();
+        var key = $"atlas:test:{Guid.NewGuid():N}";
+        using var olderReader = new RedisDiscoveryCache(connection);
+        using var newerReader = new RedisDiscoveryCache(connection);
+        using var inspection = ConnectionMultiplexer.Connect(connection);
+        var database = inspection.GetDatabase();
+
+        try
+        {
+            // Adjacent bigint values beyond Lua's exact floating-point integer range.
+            const long older = 9_007_199_254_740_992L;
+            newerReader.Write(key, older + 1, "newer snapshot");
+            olderReader.Write(key, older, "late older snapshot");
+
+            Assert.AreEqual("newer snapshot", newerReader.Read<string>([key], older + 1).Single());
+            Assert.IsNull(olderReader.Read<string>([key], older).Single());
+            Assert.IsNull(database.KeyTimeToLive(key));
+        }
+        finally
+        {
+            database.KeyDelete(key);
+        }
+    }
+
+    [TestMethod]
     public void Restart_reuses_filtered_page_and_cards_until_a_committed_revision_changes()
     {
         var connection = ConnectionString();
