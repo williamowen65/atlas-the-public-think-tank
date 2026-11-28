@@ -46,7 +46,13 @@ try {
 
   if (rows.length) {
     console.log(latest.path);
-    console.table(rows);
+    if (process.stdout.isTTY) {
+      console.table(rows);
+    } else {
+      // Windows PowerShell may decode piped Unicode table borders using a legacy code page.
+      console.log(Object.keys(rows[0]).join(' | '));
+      for (const row of rows) console.log(Object.values(row).join(' | '));
+    }
   } else {
     console.log('No Discovery cache summaries in', latest?.path ?? directory);
     console.log('Start npm run dev:lan:api and load or scroll the Discovery feed, then rerun this command.');
