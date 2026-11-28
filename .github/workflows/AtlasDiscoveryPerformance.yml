@@ -1,23 +1,33 @@
 name: Atlas Discovery performance
 
 on:
+  push:
+    branches: [feature/discovery-performance-audit]
+    paths:
+      - '.github/workflows/AtlasDiscoveryPerformance.yml'
+      - 'src/Atlas.Persistence/Discovery/**'
+      - 'src/hosts/Atlas.Web/dev/**'
   workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment to measure
+        type: choice
+        options: [runner, demo]
+        default: runner
 
 permissions:
   contents: read
 
 concurrency:
-  group: atlas-discovery-performance-demo
+  group: atlas-discovery-performance-${{ inputs.target || 'runner' }}
   cancel-in-progress: false
 
 jobs:
   audit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    defaults:
-      run:
-        working-directory: src/hosts/Atlas.Web
+    timeout-minutes: 25
     env:
+      AUDIT_TARGET: ${{ inputs.target || 'runner' }}
       ATLAS_DEMO_ORIGIN: ${{ vars.ATLAS_PERFORMANCE_DEMO_ORIGIN }}
     steps:
       - uses: actions/checkout@v7
@@ -26,16 +36,77 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: src/hosts/Atlas.Web/package-lock.json
-      - name: Check demo configuration
-        run: test -n "$ATLAS_DEMO_ORIGIN" || (echo 'Set ATLAS_PERFORMANCE_DEMO_ORIGIN to the Atlas demo frontend origin.' && exit 1)
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium --only-shell
-      - name: Measure demo Discovery
-        run: npm run audit:performance -- "$ATLAS_DEMO_ORIGIN" demo
-      - name: Keep audit results
+      - name: Install web and browser dependencies
+        working-directory: src/hosts/Atlas.Web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium --only-shell
+      - uses: actions/setup-dotnet@v6
+        if: env.AUDIT_TARGET == 'runner'
+        with:
+          dotnet-version: '10.0.x'
+      - uses: docker/setup-buildx-action@v4
+        if: env.AUDIT_TARGET == 'runner'
+      - name: Build the SQL Server test image
+        if: env.AUDIT_TARGET == 'runner'
+        uses: docker/build-push-action@v7
+        with:
+          context: tests/infrastructure/sqlserver
+          load: true
+          tags: atlas-sql-fts:ci
+          cache-from: type=gha,scope=atlas-sql-fts
+          cache-to: type=gha,mode=max,scope=atlas-sql-fts
+      - name: Start isolated SQL Server and Redis
+        if: env.AUDIT_TARGET == 'runner'
+        run: |
+          sql_password='Atlas_CI_Only_29!Password'
+          docker run -d --name atlas-audit-sql -p 127.0.0.1:1433:1433 \
+            -e ACCEPT_EULA=Y -e MSSQL_PID=Developer \
+            -e "MSSQL_SA_PASSWORD=$sql_password" atlas-sql-fts:ci
+          docker run -d --name atlas-audit-redis -p 127.0.0.1:6379:6379 redis:7.4-alpine
+          timeout 150 bash -c 'until docker exec atlas-audit-sql /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -P "$1" -C -b -Q "SELECT 1" >/dev/null 2>&1; do sleep 2; done' _ "$sql_password"
+          timeout 30 bash -c 'until docker exec atlas-audit-redis redis-cli ping | grep -qx PONG; do sleep 1; done'
+          {
+            echo "ATLAS_SQL_CONNECTION_STRING=Server=127.0.0.1,1433;Database=AtlasDiscoveryAudit;User ID=sa;Password=$sql_password;TrustServerCertificate=True;Encrypt=True"
+            echo 'ATLAS_DISCOVERY_REDIS_CONNECTION=127.0.0.1:6379'
+            echo "ATLAS_TELEMETRY_DIRECTORY=$GITHUB_WORKSPACE/logs/observability"
+          } >> "$GITHUB_ENV"
+      - name: Seed Discovery and start Atlas
+        if: env.AUDIT_TARGET == 'runner'
+        env:
+          ASPNETCORE_ENVIRONMENT: Development
+          ATLAS_STORYBOOK_API_URL: http://127.0.0.1:7240
+        run: |
+          dotnet run --project src/hosts/Atlas.Admin -- --initialize-local-database --seed-demo
+          mkdir -p logs/observability
+          dotnet run --project src/hosts/Atlas.Api --no-launch-profile --urls http://127.0.0.1:7240 \
+            >logs/observability/audit-api.log 2>&1 &
+          npm --prefix src/hosts/Atlas.Web run dev -- --port 5173 --strictPort \
+            >logs/observability/audit-web.log 2>&1 &
+          timeout 180 bash -c 'until curl -fsS http://127.0.0.1:7240/health/live >/dev/null &&
+            curl -fsS http://127.0.0.1:5173/ >/dev/null; do sleep 2; done'
+      - name: Run Discovery audit
+        working-directory: src/hosts/Atlas.Web
+        run: |
+          if [[ "$AUDIT_TARGET" == demo ]]; then
+            test -n "$ATLAS_DEMO_ORIGIN" || { echo 'Set ATLAS_PERFORMANCE_DEMO_ORIGIN to the Atlas demo frontend origin.'; exit 1; }
+            npm run audit:performance -- "$ATLAS_DEMO_ORIGIN" demo
+          else
+            npm run audit:performance -- http://localhost:5173
+          fi
+      - name: Publish run summary
+        if: always()
+        run: node src/hosts/Atlas.Web/dev/performance/githubSummary.mjs >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload audit results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: atlas-discovery-performance
           path: logs/observability/performance/*.json
           retention-days: 14
+      - name: Show runner diagnostics
+        if: failure() && env.AUDIT_TARGET == 'runner'
+        run: |
+          tail -n 80 logs/observability/audit-{api,web}.log || true
+          docker logs --tail 60 atlas-audit-sql || true

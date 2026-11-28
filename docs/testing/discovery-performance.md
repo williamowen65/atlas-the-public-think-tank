@@ -18,9 +18,27 @@ Each stage prints its report and saves it under the repo's ignored `logs/observa
 
 If local cache metrics are empty, check that the API was started in Development with the telemetry directory above. If using a custom output directory, set `ATLAS_TELEMETRY_DIRECTORY` in both terminals. `npm run audit:discovery-cache` still provides the individual cache request rows. Both commands read data while the API is running.
 
+## GitHub Actions
+
+Open **Actions → Atlas Discovery performance** and select the run for your
+commit. Before this workflow reaches the default branch, pushes that change the
+audit or Discovery code on `feature/discovery-performance-audit` trigger it
+automatically. You can use **Re-run all jobs** on a completed run to repeat that
+commit. Once the workflow is on the default branch, use **Run workflow**, choose
+the branch to test, and keep the target set to **runner**.
+
+The runner starts its own SQL Server, Redis, API, and frontend, and seeds a fresh
+demo dataset. It measures that isolated fixture with the checked-out code.
+Expect different timings from a Windows workstation or the hosted Azure demo.
+
+Share the **run URL**. The Summary tab shows one row per completed stage and
+the **atlas-discovery-performance** artifact contains the JSON report with
+browser samples and server cache measurements. If the audit stops on a failed
+stage, the summary and artifact still include the stages that produced results.
+
 ## Redis 03 and Azure Monitor
 
-Use the demo **frontend** origin with `npm run audit:performance -- https://<demo-frontend-host> demo`. For GitHub Actions, set the repository variable `ATLAS_PERFORMANCE_DEMO_ORIGIN` to that demo origin and run **Atlas Discovery performance** manually once the workflow is available on the default branch. The GitHub run identifies the workflow commit. Record the deployed commit separately if the demo is running another build. Keep the JSON artifact so you have each stage's UTC timestamps and measurements.
+Use the demo **frontend** origin with `npm run audit:performance -- https://<demo-frontend-host> demo`. For GitHub Actions, set the repository variable `ATLAS_PERFORMANCE_DEMO_ORIGIN` to that demo origin and run **Atlas Discovery performance** with the **demo** target once the workflow is available on the default branch. The GitHub run identifies the workflow commit. Record the deployed commit separately if the demo is running another build. Keep the JSON artifact so you have each stage's UTC timestamps and measurements.
 
 1. Open the demo Application Insights resource and select **Metrics**. Pick the absolute time window for one stage. Look for `atlas.discovery.phase.duration` and split by phase where available. Compare `RevisionCheck`, `ExternalRead`, and `PageRebuild` between stages. For cache lookups, use `atlas.discovery.cache.lookups` and split by layer and outcome where available. If a custom metric is absent in the selected namespace, check a larger time range and confirm the demo is exporting Atlas telemetry.
 2. In `atlas-rehearsal-redis03-logs` → **Logs**, use the same UTC range. Start with `AppRequests` and filter to the Discovery request operation. Compare request count, duration, and failures. Inspect a slow operation in Application Insights transaction diagnostics or look up its `OperationId` in `AppDependencies` to see associated dependency calls that were captured.
