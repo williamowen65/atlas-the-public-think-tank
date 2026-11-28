@@ -96,7 +96,15 @@ public static class ApiServices
             var redis = configuration["ATLAS_DISCOVERY_REDIS_CONNECTION"];
             return new DiscoveryCache(external: string.IsNullOrWhiteSpace(redis) ? null : new RedisDiscoveryCache(redis));
         });
-        services.AddScoped<IDiscoveryReadQuery>(s => new SqlDiscoveryReadQuery(open, s.GetRequiredService<DiscoveryCache>()));
+        if (configuration.GetValue<bool>("ATLAS_DISCOVERY_CACHE_PUBLIC_RESPONSES") &&
+            !string.IsNullOrWhiteSpace(configuration["ATLAS_DISCOVERY_REDIS_CONNECTION"]))
+        {
+            services.AddSingleton<DiscoveryRevisionLease>();
+            services.AddHostedService<DiscoveryRevisionWorker>();
+        }
+        services.AddScoped<IDiscoveryReadQuery>(s => new SqlDiscoveryReadQuery(open, s.GetRequiredService<DiscoveryCache>(),
+            s.GetRequiredService<IWebHostEnvironment>().IsDevelopment()
+                ? s.GetService<DiscoveryRevisionLease>() : null));
         services.AddScoped<IDiscoveryService>(s => new DiscoveryService(s.GetRequiredService<IDiscoveryReadQuery>()));
         services.AddScoped<RequestActor>();
         services.AddScoped<DevelopmentAccountMail>();

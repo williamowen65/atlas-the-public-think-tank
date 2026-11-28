@@ -2,7 +2,7 @@ name: Atlas Discovery performance
 
 on:
   push:
-    branches: [feature/discovery-performance-audit]
+    branches: [feature/discovery-performance-audit, experiment/discovery-cached-responses]
     paths:
       - '.github/workflows/AtlasDiscoveryPerformance.yml'
       - 'src/Atlas.Persistence/Discovery/**'
@@ -72,10 +72,17 @@ jobs:
             echo 'ATLAS_DISCOVERY_REDIS_CONNECTION=127.0.0.1:6379'
             echo "ATLAS_TELEMETRY_DIRECTORY=$GITHUB_WORKSPACE/logs/observability"
           } >> "$GITHUB_ENV"
+      - name: Verify cached response freshness
+        if: env.AUDIT_TARGET == 'runner' && github.ref_name == 'experiment/discovery-cached-responses'
+        run: |
+          ATLAS_SQL_TEST_CONNECTION_STRING="$ATLAS_SQL_CONNECTION_STRING" \
+          ATLAS_DISCOVERY_REDIS_TEST_CONNECTION="$ATLAS_DISCOVERY_REDIS_CONNECTION" \
+            dotnet test tests/Atlas.Persistence.Tests --filter FullyQualifiedName~Warm_public_feed_skips_sql
       - name: Seed Discovery and start Atlas
         if: env.AUDIT_TARGET == 'runner'
         env:
           ASPNETCORE_ENVIRONMENT: Development
+          ATLAS_DISCOVERY_CACHE_PUBLIC_RESPONSES: ${{ github.ref_name == 'experiment/discovery-cached-responses' && 'true' || 'false' }}
           ATLAS_STORYBOOK_API_URL: http://127.0.0.1:7240
         run: |
           dotnet run --project src/hosts/Atlas.Admin -- --initialize-local-database --seed-demo
