@@ -1,7 +1,9 @@
+using System.Data.Common;
 using System.Text.Json;
 using Atlas.Discovery;
 using Atlas.Persistence.Discovery;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace Atlas.Persistence.Tests;
 
@@ -10,6 +12,101 @@ public sealed class DiscoveryCacheTests
 {
     private static DiscoveryCandidate Candidate(Guid id, double average, int votes = 1) => new(id, "Café " + id, "evidence", Guid.NewGuid(), Guid.NewGuid(), false, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, votes, average, [], []);
 
+
+    [TestMethod]
+    public void An_older_completed_page_cannot_replace_a_newer_cached_page()
+    {
+        using var cache = new DiscoveryCache();
+        var older = new DiscoveryPage([], 0, 1, 3);
+        var newer = older with { TotalCount = 1 };
+
+        // Simulate a reader on revision 1 finishing after the revision 2 reader.
+        cache.PutPage("page", 2, newer);
+        cache.PutPage("page", 1, older);
+
+        Assert.AreSame(newer, cache.PeekPage("page")?.Value);
+        Assert.IsNull(cache.FindPage("page", 1));
+    }
+
+    [TestMethod]
+    public async Task Page_rebuild_only_blocks_readers_for_its_own_key_and_revision()
+    {
+        using var cache = new DiscoveryCache();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            using var page = cache.CoordinatePageRebuild("page", 1);
+            entered.SetResult();
+            release.Wait();
+        });
+
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            await Task.Run(() =>
+            {
+                using var differentPage = cache.CoordinatePageRebuild("other", 1);
+                using var differentRevision = cache.CoordinatePageRebuild("page", 2);
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+
+            using var waiting = new ManualResetEventSlim();
+            var samePage = Task.Run(() =>
+            {
+                waiting.Set();
+                using var page = cache.CoordinatePageRebuild("page", 1);
+            });
+            Assert.IsTrue(waiting.Wait(TimeSpan.FromSeconds(5)));
+            Assert.AreNotSame(samePage, await Task.WhenAny(samePage, Task.Delay(100)));
+            release.Set();
+            await samePage.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.Set();
+            await holder.WaitAsync(TimeSpan.FromSeconds(5));
+            release.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task Concurrent_page_misses_validate_together_and_rebuild_once()
+    {
+        using var fixture = SqlTestDatabase.Create(useCurrentModel: true, installFullText: false);
+        using (var db = fixture.Open())
+            db.Database.ExecuteSqlRaw("ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON");
+        var candidate = Candidate(Guid.NewGuid(), 8);
+        DiscoverySqlFixture.Seed(fixture, candidate);
+        using var cache = new DiscoveryCache();
+        using var revisionBarrier = new Barrier(2);
+        var commands = new OverlappingRevisionReads(revisionBarrier);
+        var query = new SqlDiscoveryReadQuery(() => fixture.OpenWithInterceptor(commands), cache);
+
+        var first = Task.Run(() => query.DiscoverPage(new()));
+        var second = Task.Run(() => query.DiscoverPage(new()));
+        var pages = await Task.WhenAll(first, second);
+
+        Assert.AreEqual(candidate.NodeId, pages[0].Items.Single().NodeId);
+        Assert.AreEqual(candidate.NodeId, pages[1].Items.Single().NodeId);
+        Assert.AreEqual(1, commands.Rebuilds);
+    }
+
+    private sealed class OverlappingRevisionReads(Barrier revisionBarrier) : DbCommandInterceptor
+    {
+        private int _rebuilds;
+        public int Rebuilds => Volatile.Read(ref _rebuilds);
+
+        public override DbDataReader ReaderExecuted(
+            DbCommand command, CommandExecutedEventData eventData, DbDataReader result)
+        {
+            if (command.CommandText.Contains("Discovery revision check", StringComparison.Ordinal) &&
+                !revisionBarrier.SignalAndWait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("Both reads should reach the SQL revision check concurrently.");
+            if (command.CommandText.Contains("Discovery ranked page", StringComparison.Ordinal))
+                Interlocked.Increment(ref _rebuilds);
+            return result;
+        }
+    }
 
     [TestMethod]
     public void Moderator_full_hidden_cards_never_poison_public_detail_cache()

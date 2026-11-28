@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using Atlas.Contracts.Observability;
 using StackExchange.Redis;
@@ -10,18 +11,31 @@ public sealed class RedisDiscoveryCache : IDisposable
 {
     private const int MaxEntryBytes = 128 * 1024;
     internal sealed record Entry<T>(long Revision, T Value);
+    // Compare the persisted decimal revision as a string to retain bigint precision in Lua.
+    private const string Publish = """
+        local current = redis.call('GET', KEYS[1])
+        local revision = current and string.match(current, '^{"Revision":(%d+),')
+        local incoming = ARGV[1]
+        if revision and (#revision > #incoming or (#revision == #incoming and revision > incoming)) then
+            return 0
+        end
+        redis.call('SET', KEYS[1], ARGV[2])
+        return 1
+        """;
     private readonly ConfigurationOptions _options;
+    private readonly object _connect = new();
     private ConnectionMultiplexer? _connection;
     private long _unavailableSince;
 
     public RedisDiscoveryCache(string connectionString)
     {
-        _options = ConfigurationOptions.Parse(connectionString);
-        _options.AbortOnConnectFail = false;
-        _options.ConnectRetry = 0;
-        _options.ConnectTimeout = 500;
-        _options.SyncTimeout = 500;
-        _options.BacklogPolicy = BacklogPolicy.FailFast;
+        var options = ConfigurationOptions.Parse(connectionString);
+        options.AbortOnConnectFail = false;
+        options.ConnectRetry = 0;
+        options.ConnectTimeout = 500;
+        options.SyncTimeout = 500;
+        options.BacklogPolicy = BacklogPolicy.FailFast;
+        _options = options;
     }
 
     internal T?[] Read<T>(string[] keys, long revision) where T : class
@@ -56,17 +70,29 @@ public sealed class RedisDiscoveryCache : IDisposable
         {
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new Entry<T>(revision, value));
             if (bytes.Length > MaxEntryBytes) return DiscoveryMeasurementOutcome.Skipped;
-            return Database().StringSet(key, bytes)
-                ? DiscoveryMeasurementOutcome.Completed
-                : DiscoveryMeasurementOutcome.Failed;
+            var published = (long)Database().ScriptEvaluate(Publish, [key],
+                [revision.ToString(CultureInfo.InvariantCulture), bytes]);
+            return published == 1 ? DiscoveryMeasurementOutcome.Completed : DiscoveryMeasurementOutcome.Skipped;
         });
     }
 
     private IDatabase Database()
     {
-        _connection ??= ConnectionMultiplexer.Connect(_options);
-        if (!_connection.IsConnected) throw new TimeoutException("Discovery Redis is unavailable.");
-        return _connection.GetDatabase();
+        var connection = Volatile.Read(ref _connection);
+        if (connection is null)
+        {
+            lock (_connect)
+            {
+                connection = _connection;
+                if (connection is null)
+                {
+                    connection = ConnectionMultiplexer.Connect(_options);
+                    Volatile.Write(ref _connection, connection);
+                }
+            }
+        }
+        if (!connection.IsConnected) throw new TimeoutException("Discovery Redis is unavailable.");
+        return connection.GetDatabase();
     }
 
     private void Measure(DiscoveryPhase phase, Func<DiscoveryMeasurementOutcome> operation)
@@ -75,7 +101,8 @@ public sealed class RedisDiscoveryCache : IDisposable
         var outcome = DiscoveryMeasurementOutcome.Skipped;
         try
         {
-            if (_unavailableSince != 0 && Stopwatch.GetElapsedTime(_unavailableSince) < TimeSpan.FromSeconds(15))
+            var unavailableSince = Interlocked.Read(ref _unavailableSince);
+            if (unavailableSince != 0 && Stopwatch.GetElapsedTime(unavailableSince) < TimeSpan.FromSeconds(15))
                 return;
             outcome = operation();
         }
@@ -85,7 +112,7 @@ public sealed class RedisDiscoveryCache : IDisposable
         }
         catch (Exception error) when (error is RedisException or TimeoutException or ObjectDisposedException)
         {
-            _unavailableSince = Stopwatch.GetTimestamp();
+            Interlocked.Exchange(ref _unavailableSince, Stopwatch.GetTimestamp());
             outcome = DiscoveryMeasurementOutcome.Failed;
         }
         finally
