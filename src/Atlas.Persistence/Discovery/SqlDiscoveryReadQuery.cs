@@ -18,7 +18,8 @@ public sealed class SqlDiscoveryReadQuery(
     // The primary-constructor parameter is available throughout this class.
     // Console Program.cs creates one DiscoveryCache and passes it here. Tests and
     // other callers may omit it to run the same database query without cache reuse.
-    DiscoveryCache? cache = null)
+    DiscoveryCache? cache = null,
+    DiscoveryRevisionLease? responseRevision = null)
     : IDiscoveryReadQuery, IDiscoveryAuthorListing, IDiscoveryPersonalVotes
 {
     public DiscoveryPage DiscoverModeratorPage(DiscoveryQuery query) => Read(query, null, true, true);
@@ -98,6 +99,26 @@ public sealed class SqlDiscoveryReadQuery(
         var cachePage = paged && query.SearchText is null;
         var external = paged && !includeHidden ? cache?.External : null;
         var pageKey = DiscoveryCache.PageKey(query, authoredIds, includeHidden);
+        var responseKey = responseRevision is not null && external is not null && authoredIds is null &&
+            !authorListing && query == new DiscoveryQuery(Page: query.Page)
+            ? cache!.ExternalKey("public-feed-response-v1:" + pageKey) : null;
+        if (responseKey is not null)
+        {
+            var responseStarted = Stopwatch.GetTimestamp();
+            var cached = external!.ReadEntries<DiscoveryPage>([responseKey])[0];
+            if (cached is not null && responseRevision!.CanServe(cached.Revision))
+            {
+                var cachedCards = cached.Value.Items.Count(item => item.Card is not null);
+                Telemetry.RecordDiscoveryCache(new(query.Page, DiscoveryCacheSource.Redis, 0,
+                    cachedCards, 0, cached.Value.Items.Count - cachedCards)
+                {
+                    Scope = "discovery",
+                    TotalMs = Stopwatch.GetElapsedTime(readStarted).TotalMilliseconds,
+                    RedisPageMs = Stopwatch.GetElapsedTime(responseStarted).TotalMilliseconds
+                });
+                return cached.Value;
+            }
+        }
         var externalPageKey = cachePage && external is not null ? cache!.ExternalKey("page:" + pageKey) : null;
         var memoryPage = cachePage ? cache?.PeekPage(pageKey) : null;
         var redisPageStarted = Stopwatch.GetTimestamp();
@@ -299,8 +320,6 @@ public sealed class SqlDiscoveryReadQuery(
                     external.Write(DetailKey(card.NodeId), revision.DetailVersion, card);
         }
 
-        var commitAndPublishMs = Stopwatch.GetElapsedTime(commitStarted).TotalMilliseconds;
-
         // 10. Return a copy with its public cards attached. Cached ranked pages remain
         // separate from detail entries; personalized participant votes are not included.
         var result = page with
@@ -318,6 +337,10 @@ public sealed class SqlDiscoveryReadQuery(
                 })
                 .ToArray())
         };
+        // This Redis write rejects publication when a newer snapshot already won.
+        if (responseKey is not null && result.Items.Count > 0)
+            external!.Write(responseKey, revision.PageVersion, result);
+        var commitAndPublishMs = Stopwatch.GetElapsedTime(commitStarted).TotalMilliseconds;
         var rankingSource = pageMiss ? DiscoveryCacheSource.Sql
             : externalPage is not null ? DiscoveryCacheSource.Redis : DiscoveryCacheSource.ProcessMemory;
         Telemetry.RecordDiscoveryCache(new(page.Page, rankingSource, memoryCardCount,

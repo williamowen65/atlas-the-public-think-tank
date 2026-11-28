@@ -204,6 +204,68 @@ public sealed class RedisDiscoveryCacheTests
         Assert.IsEmpty(new SqlDiscoveryReadQuery(Open, afterHide).DiscoverPage(query).Items);
     }
 
+    [TestMethod]
+    public void Warm_public_feed_skips_sql_until_the_observed_revision_changes_or_expires()
+    {
+        var redis = ConnectionString();
+        using var fixture = SqlTestDatabase.Create(useCurrentModel: true, installFullText: false);
+        using (var db = fixture.Open())
+            db.Database.ExecuteSqlRaw("ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON");
+        var candidate = new DiscoveryCandidate(Guid.NewGuid(), "Original title", "evidence",
+            Guid.NewGuid(), Guid.NewGuid(), false, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 1, 8, [], []);
+        DiscoverySqlFixture.Seed(fixture, candidate);
+
+        var clock = new RevisionClock();
+        var lease = new DiscoveryRevisionLease(clock);
+        void Refresh()
+        {
+            using var db = fixture.Open();
+            lease.Observe(db.Set<DiscoveryRevisionRow>().Single().PageVersion, clock.GetTimestamp());
+        }
+
+        using var cache = new DiscoveryCache(external: new RedisDiscoveryCache(redis));
+        var commands = new SqlReads();
+        var query = new SqlDiscoveryReadQuery(() => fixture.OpenWithInterceptor(commands), cache, lease);
+        Refresh();
+        Assert.AreEqual("Original title", query.DiscoverPage(new()).Items.Single().Card!.Title);
+        commands.Reset();
+        var warm = query.DiscoverPage(new()).Items.Single().Card!;
+        Assert.AreEqual("Original title", warm.Title);
+        Assert.AreEqual(candidate.SearchableContent, warm.PreviewBlocks.Single().Content.Markdown);
+        Assert.AreEqual(0, commands.RevisionChecks + commands.OtherReads);
+
+        using (var db = fixture.Open())
+        {
+            db.NodeRows.Single().Title = "Committed edit";
+            db.SaveChanges();
+        }
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.AreEqual("Committed edit", query.DiscoverPage(new()).Items.Single().Card!.Title);
+        Assert.AreEqual(1, commands.RevisionChecks);
+
+        Refresh();
+        using (var db = fixture.Open())
+        {
+            db.ModerationCaseRows.Add(new ModerationCaseRow
+            {
+                Id = Guid.NewGuid(), NodeId = candidate.NodeId, ReporterId = candidate.AuthorParticipantId,
+                ReportedTitle = "Committed edit", Reason = "Spam", Status = 2, PublicReason = 1,
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+            db.SaveChanges();
+        }
+        Refresh();
+        Assert.IsEmpty(query.DiscoverPage(new()).Items);
+    }
+
+    private sealed class RevisionClock : TimeProvider
+    {
+        private long _ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        internal void Advance(TimeSpan elapsed) => _ticks += elapsed.Ticks;
+    }
+
     private void RecordReads(string phase, SqlReads commands) =>
         TestContext.WriteLine($"{phase}: {commands.RevisionChecks} revision reads ({commands.RevisionMs:F2} ms), " +
             $"{commands.OtherReads} rebuild reads ({commands.RebuildMs:F2} ms).");

@@ -36,6 +36,23 @@ the **atlas-discovery-performance** artifact contains the JSON report with
 browser samples and server cache measurements. If the audit stops on a failed
 stage, the summary and artifact still include the stages that produced results.
 
+## Cached public responses experiment
+
+The `experiment/discovery-cached-responses` branch enables
+`ATLAS_DISCOVERY_CACHE_PUBLIC_RESPONSES=true` on its isolated GitHub runner.
+Set this variable before starting a Development API with Redis to try it locally.
+
+A worker reads the committed SQL page revision once per second per instance.
+The API can return a complete, unfiltered public Discovery page from Redis
+without any per-request SQL when its revision matches a worker observation
+less than two seconds old. The existing SQL path handles cache misses, expired
+observations, and Redis outages. SQL writes continue to advance the revision
+in the same transaction as the data change.
+
+Already-cached public data can lag a committed edit or hide within the
+observation window. The experiment is restricted to Development hosts.
+Use the runner baseline from PR #450 for comparison.
+
 ## Redis 03 and Azure Monitor
 
 Use the demo **frontend** origin with `npm run audit:performance -- https://<demo-frontend-host> demo`. For GitHub Actions, set the repository variable `ATLAS_PERFORMANCE_DEMO_ORIGIN` to that demo origin and run **Atlas Discovery performance** with the **demo** target once the workflow is available on the default branch. The GitHub run identifies the workflow commit. Record the deployed commit separately if the demo is running another build. Keep the JSON artifact so you have each stage's UTC timestamps and measurements.
