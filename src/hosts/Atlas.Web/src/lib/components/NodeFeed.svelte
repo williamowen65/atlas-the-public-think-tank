@@ -53,6 +53,7 @@
 
 <script lang="ts">
   import LoadingPlaceholder from './LoadingPlaceholder.svelte';
+  import GraphWakeupNotice from './GraphWakeupNotice.svelte';
   import type { Snippet } from 'svelte';
   import NodeCard, { type NodeCardPresentation } from './NodeCard.svelte';
   import type { LoadOlderAncestors } from './Breadcrumb.svelte';
@@ -62,6 +63,7 @@
     items,
     loading = false,
     loadingNotice = '',
+    databaseResuming = false,
     hasMore = false,
     hasPrevious = false,
     error = '',
@@ -98,6 +100,8 @@
     loading?: boolean;
     /** Slow-request feedback, announced outside the busy list and above placeholders. */
     loadingNotice?: string;
+    /** The API identified its specific database-resume response. */
+    databaseResuming?: boolean;
     /** Whether more feed pages remain. Enables automatic loading and the Load more button. */
     hasMore?: boolean;
     /** Whether an earlier discovery page can be prepended while the visitor scrolls upward. */
@@ -206,11 +210,19 @@
 -->
 
 <!-- Keep delay feedback outside aria-busy so assistive technology can announce it now. -->
-<div class="node-feed" class:mini-notice={presentation === 'mini' && connected && inline && !!loadingNotice} role={loadingNotice ? 'status' : undefined} aria-live="polite">
-  {#if loadingNotice}<p>{loadingNotice}</p>{/if}
+<div class="node-feed" class:mini-notice={presentation === 'mini' && connected && inline && !!loadingNotice}>
+  {#if loadingNotice}
+    {#if initialLoading && presentation !== 'mini'}
+      <GraphWakeupNotice message={loadingNotice} />
+    {:else}
+      <p role="status" aria-live="polite">{loadingNotice}</p>
+    {/if}
+  {:else if databaseResuming && !items.length}
+    <GraphWakeupNotice message={error} databaseResuming />
+  {/if}
 </div>
 <section class="node-feed" aria-label="Node feed" aria-busy={loading || initialLoading}>
-  {#if initialLoading && presentation !== 'mini'}<LoadingPlaceholder />{/if}
+  {#if initialLoading && presentation !== 'mini' && !loadingNotice}<LoadingPlaceholder />{/if}
   {#if hasPrevious}<div class="feed-head" bind:this={head}>
       <button type="button" disabled={loading || !!error || !onLoadPrevious} onclick={onLoadPrevious}
         >Load previous nodes</button
@@ -262,7 +274,7 @@
     remains the manual/retry path.
   -->
   <div class="feed-tail" class:mini-tail={presentation === 'mini'} bind:this={tail}>
-    {#if error}<p role={errorRole}>{error}</p>{/if}
+    {#if error && !(databaseResuming && !items.length)}<p role={errorRole}>{error}</p>{/if}
     {#if !loading && !error && !items.length && !hasMore && emptyTypeName && onCreateFirst}
       <div class="empty-invitation">
         <h3>Be the first to contribute</h3>
@@ -274,7 +286,7 @@
           >Add {singularType}</button
         >
       </div>
-    {:else if !initialLoading}<p role="status">
+    {:else if !initialLoading && !(databaseResuming && !items.length)}<p role="status">
         {loading
           ? 'Loading nodes…'
           : !items.length

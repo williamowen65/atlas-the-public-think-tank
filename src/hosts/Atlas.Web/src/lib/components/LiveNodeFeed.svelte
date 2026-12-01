@@ -409,6 +409,7 @@
   {hasPrevious}
   {error}
   errorRole={databaseResuming ? 'status' : 'alert'}
+  {databaseResuming}
   {presentation}
   {connected}
   {inline}
