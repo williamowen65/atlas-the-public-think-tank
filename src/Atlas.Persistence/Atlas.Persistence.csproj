@@ -10,7 +10,7 @@
     <ProjectReference Include="../Atlas.Observability/Atlas.Observability.csproj" />
     <EmbeddedResource Include="Discovery/*.sql" />
     <InternalsVisibleTo Include="Atlas.Persistence.Tests" />
-    <PackageReference Include="StackExchange.Redis" Version="3.4.35" />
+    <PackageReference Include="StackExchange.Redis" Version="3.6.0" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" Version="10.0.14" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.14" />
@@ -18,7 +18,7 @@
     <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
     <PackageReference Include="Microsoft.Data.SqlClient.Extensions.Azure" Version="7.1.2" />
     <!-- SqlClient brings Pkcs transitively; require the patched .NET 10 package (GHSA-846f-f764-76mx). -->
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.15" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.13">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
